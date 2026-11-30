@@ -13,9 +13,9 @@ or exits fullscreen.
 
 ## Module responsibilities
 
-- `src/ui/src/lib.rs`: the complete GPUI application state and view tree: overlays, input callbacks, playback commands, playlist synchronization, and image handoff.
-- `src/video/src/rendering/renderer.rs`: converts decoded frames to portable BGRA bytes for the GPUI frontend.
-- `src/video/src/mailbox.rs`: keeps only the most recent frame, so the UI cannot build up a backlog.
+- `src/ui/lib.rs`: the complete GPUI application state and view tree: overlays, input callbacks, playback commands, playlist synchronization, and image handoff.
+- `src/video/rendering/renderer.rs`: converts decoded frames to portable BGRA bytes for the GPUI frontend.
+- `src/video/mailbox.rs`: keeps only the most recent frame, so the UI cannot build up a backlog.
 
 The GPUI poll task takes the newest `VideoFrame` on the UI event loop and creates a `RenderImage` from its BGRA bytes. No PNG/JPEG encoding, decoder, ALSA pointer, or worker-owned media object crosses this boundary. Replacing the stored image drops the prior GPUI image, so the presentation side also remains latest-wins.
 

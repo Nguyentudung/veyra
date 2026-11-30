@@ -2,9 +2,11 @@
 
 Detailed technical documentation is organized in [docs/architecture.md](docs/architecture.md), [docs/playback.md](docs/playback.md), [docs/ui.md](docs/ui.md), [docs/platforms.md](docs/platforms.md), [docs/development.md](docs/development.md), [docs/performance.md](docs/performance.md), and [docs/roadmap.md](docs/roadmap.md).
 
-Veyra is a native desktop media player written in Rust with GPUI. First-party application code is consolidated under the root `src/` directory: each domain is an independent Cargo crate in `src/<crate>/`, while `src/main.rs` remains the executable entry point.
+Veyra is a native desktop media player written in Rust with GPUI. It is one
+Cargo crate: first-party domains live as Rust modules under `src/`, and
+`src/main.rs` is the executable entry point.
 
-The main crates are:
+The main modules are:
 
 - `src/app` — application bootstrap.
 - `src/ui` — GPUI desktop interface and overlay composition.
@@ -34,7 +36,7 @@ sudo apt install ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswscale-
 cargo run
 ```
 
-Run the workspace with `cargo run` and test all crates with `cargo test --workspace`.
+Run the app with `cargo run` and all unit tests with `cargo test`.
 
 ## Benchmark Veyra against mpv
 
@@ -55,7 +57,7 @@ diagnostic-only for cross-player renderer RAM and physical-display FPS.
 
 ## Architecture and research
 
-`src/playlist/src/lib.rs` contains application-owned playlist logic. `src/video/src/` owns the isolated media worker, FFmpeg format/codec contexts, ALSA output, resampling, and the synchronized one-frame mailbox. `src/ui/src/lib.rs` is the GPUI state/view boundary: it turns the worker's portable BGRA frame into a GPUI `RenderImage` and never performs decode or audio work. The interface contains the video canvas, floating transport controls, timeline, volume control, Statistics view, options menu, and Lua console.
+`src/playlist/lib.rs` contains application-owned playlist logic. `src/video/` owns the isolated media worker, FFmpeg format/codec contexts, ALSA output, resampling, and the synchronized one-frame mailbox. `src/ui/lib.rs` is the GPUI state/view boundary: it turns the worker's portable BGRA frame into a GPUI `RenderImage` and never performs decode or audio work. The interface contains the video canvas, floating transport controls, timeline, volume control, Statistics view, options menu, and Lua console.
 
 VLC, FFmpeg, Symphonia, and GStreamer source were evaluated for separation of input/demux, codec modules, clocks, outputs, and playlist orchestration. FFmpeg was selected for the Ubuntu MVP because its low-level libraries provide broad container/codec coverage. Veyra does not copy VLC, FFmpeg, Symphonia, or GStreamer source or assets.
 
@@ -70,7 +72,13 @@ VLC, FFmpeg, Symphonia, and GStreamer source were evaluated for separation of in
 
 ## Memory management
 
-`src/cache` provides an RAII `MemoryBudget`. The audio queue uses an 8 MiB budget in addition to its two-second frame limit, so queued samples cannot grow without bound. Reservations are released when queued chunks are dropped or played. This limits application-owned media buffers; the RSS reported by the OS also includes GPUI, FFmpeg codec contexts, ALSA buffers, shared libraries, and allocator overhead, which a cache cannot reclaim while those components are active.
+`src/cache` provides an RAII `MemoryBudget`. The audio queue is limited to one
+second of 48 kHz stereo PCM and a 512 KiB allocation budget; reservations are
+released when chunks are dropped or played. The software presentation path also
+downscales its BGRA copy above 1600×900 pixels, bounding each CPU image at about
+5.5 MiB before GPUI uploads it. This limits application-owned media buffers;
+RSS also includes GPUI, FFmpeg codec contexts, ALSA buffers, shared libraries,
+and allocator overhead, which a cache cannot reclaim while active.
 
 ## Current limitations
 

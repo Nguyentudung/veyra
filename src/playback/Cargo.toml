@@ -1,8 +1,0 @@
-[package]
-name = "veyra-playback"
-version = "0.0.24"
-edition = "2024"
-license = "Apache-2.0"
-
-[dependencies]
-veyra-video = { path = "../video" }

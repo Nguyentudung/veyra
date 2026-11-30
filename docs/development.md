@@ -16,14 +16,14 @@ pidstat -u -r -p "$(pgrep -n veyra)" 1 30
 
 ## Conventions
 
-Keep UI state and intent in `src/ui/src/`, playlist state in `src/playlist/src/`, the playback façade in `src/playback/src/`, and native media ownership in `src/video/src/`. Each first-party crate lives under `src/<crate>/`; benchmark/test-data tooling intentionally lives outside the application tree in `benchmarks/`. Do not pass native decoder/device pointers or worker-owned media objects across the GPUI boundary. Keep blocking decode/audio work on the named worker. When a feature or dependency changes, update the relevant section here or in the focused document and add verification evidence.
+Keep UI state and intent in `src/ui/`, playlist state in `src/playlist/`, the playback façade in `src/playback/`, and native media ownership in `src/video/`. These are modules in the single root crate; benchmark/test-data tooling intentionally lives outside the application tree in `benchmarks/`. Do not pass native decoder/device pointers or worker-owned media objects across the GPUI boundary. Keep blocking decode/audio work on the named worker. When a feature or dependency changes, update the relevant section here or in the focused document and add verification evidence.
 
 ## Testing
 
 Run all deterministic checks with `make test`, or directly with:
 
 ```sh
-cargo test --workspace
+cargo test
 python3 -B -m unittest discover -s benchmarks -p 'test_*.py' -v
 ```
 

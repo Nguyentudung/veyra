@@ -15,7 +15,7 @@ Real media playback and A/V measurements were not available in this headless run
 3. `Decoder::open` calls `avformat_open_input` and `avformat_find_stream_info` in `decoder/demuxer.rs`, allocates one `AVPacket`, and calls `av_find_best_stream` for video in `decoder/codec.rs`.
 4. Codec parameters are copied with `avcodec_parameters_to_context`, then the codec is opened with `avcodec_open2`.
 5. The worker repeatedly calls `av_read_frame`. Video packets are sent with `avcodec_send_packet`; decoded frames are drained with `avcodec_receive_frame`.
-6. `src/video/src/rendering/renderer.rs` lazily creates a `SwsContext` and calls `sws_scale` to produce a portable BGRA frame for GPUI.
+6. `src/video/rendering/renderer.rs` lazily creates a `SwsContext` and calls `sws_scale` to produce a portable BGRA frame for GPUI.
 7. `best_effort_timestamp`, falling back to `pts`, is converted using the selected stream time base. `PresentationClock` uses `Instant` and sleeps until the timestamp deadline before publishing.
 8. The worker stores one `VideoFrame` in `FrameMailbox`. Publishing replaces the previous unconsumed frame, so the queue is bounded at one and is latest-wins; source-frame wakes are coalesced.
 9. `ui::poll` takes the frame, builds a GPUI `RenderImage`, and displays it letterboxed in the video canvas.
@@ -62,7 +62,7 @@ flowchart LR
 
 ## Rendering implementation and bottlenecks
 
-GPUI provides the window, native decorations, UI composition, and image presentation. Veyra creates a `RenderImage` from each presented BGRA buffer. The custom renderer allocates and fills a complete BGRA buffer per presented frame. The UI poll loop wakes approximately every 16 ms and takes at most the newest frame.
+GPUI provides the window, native decorations, UI composition, and image presentation. Veyra creates a `RenderImage` from each presented BGRA buffer. The custom renderer allocates and fills a complete BGRA buffer per presented frame, capping that presentation copy at 1600×900 pixels. The UI polls at approximately 16 ms only while video is moving; audio/paused and idle state use lower refresh rates.
 
 Likely cost centers from code inspection are the synchronous worker design, `sws_scale`, per-frame full-buffer allocation, one-frame replacement, blocking ALSA writes, and video-clock sleeps that prevent packet processing. These are identified implementation risks, not measured profiles. Hardware decoding is not configured. No real FPS, CPU, memory, dropped-frame, or display-refresh measurement was produced in this audit.
 

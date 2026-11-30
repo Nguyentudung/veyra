@@ -1,27 +1,28 @@
-[workspace]
-members = [
-    "src/app", "src/cache", "src/playback", "src/playlist", "src/scripting",
-    "src/statistics", "src/ui", "src/utils", "src/video",
-]
-resolver = "2"
-
 [package]
 name = "veyra"
 version = "0.0.25"
 edition = "2024"
 license = "Apache-2.0"
 description = "A focused native desktop media player built with Rust and GPUI"
+build = "src/video/build.rs"
 
 [dependencies]
-veyra-app = { path = "src/app" }
+anyhow = "1"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+image = "0.25.10"
+mlua = { version = "0.11.4", features = ["lua55", "vendored", "send"] }
+pollster = "1.0.2"
+smallvec = "1.16"
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "glsl", "wgsl"] }
 
-[dev-dependencies]
+[build-dependencies]
+bindgen = "0.72.1"
 
 [patch.crates-io]
-# GPUI's transitive tar implementation currently pins xattr 0.2.3. That
-# release aliases Linux's ENODATA as libc::ENOATTR, a symbol libc no longer
-# exports on Linux. Keep a tiny, API-compatible Linux patch in-tree.
-xattr = { path = "third_party/gpui/xattr" }
+# GPUI's transitive tar implementation pins xattr 0.2.3, which refers to
+# libc::ENOATTR even though Linux exposes that error as ENODATA. Keep the
+# compatibility shim separate from the removed third_party tree.
+xattr = { path = "patches/xattr" }
 
 [profile.release]
 opt-level = "s"

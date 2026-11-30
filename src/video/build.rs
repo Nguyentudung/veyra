@@ -1,5 +1,6 @@
 fn main() {
-    println!("cargo:rerun-if-changed=wrapper.h");
+    const VIDEO_DIR: &str = "src/video";
+    println!("cargo:rerun-if-changed={VIDEO_DIR}/wrapper.h");
     for library in [
         "avformat",
         "avcodec",
@@ -11,7 +12,7 @@ fn main() {
         println!("cargo:rustc-link-lib={library}");
     }
     let bindings = bindgen::Builder::default()
-        .header("wrapper.h")
+        .header(format!("{VIDEO_DIR}/wrapper.h"))
         .allowlist_function("av.*")
         .allowlist_function("sws_.*")
         .allowlist_function("swr_.*")
