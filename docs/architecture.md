@@ -44,7 +44,7 @@ Status labels: **Implemented**, **Partially Implemented**, **Planned**, and **Ne
 - `src/video/decoder/codec.rs`: stream selection and AVCodecContext lifecycle.
 - `src/video/decoder/seek.rs`: seek and codec flush operations.
 - `src/video/audio/`: audio decode, resampling, volume scaling, and ALSA output.
-- `src/video/rendering/`: YUV GPU upload, direct compositor frames, software fallback, and timestamp pacing.
+- `src/video/rendering/`: software BGRA conversion, optional Vulkan readback experimentation, canvas-aware presentation sizing, and timestamp pacing.
 - `src/video/ffi.rs`: generated native bindings boundary.
 
 ```mermaid
@@ -63,6 +63,6 @@ flowchart LR
 
 ## Ownership and concurrency
 
-`Engine` in `src/playback/lib.rs` owns a command sender, mutex-protected snapshot handle, `FrameMailbox`, and one named `veyra-media-engine` thread. The worker in `src/video/worker.rs` owns `Decoder`; dropping/replacing it releases FFmpeg, swscale, swresample, and ALSA resources. GPUI never receives native decoder or device pointers. The mailbox is latest-wins: publishing a new frame replaces an older unpresented frame; GPUI similarly replaces its prior `RenderImage`. `PresentationClock` in `src/video/rendering/decoder.rs` applies decoded PTS values in stream time-base seconds before a frame is published, so packet decode speed does not determine playback speed.
+`Engine` in `src/playback/mod.rs` owns a command sender, mutex-protected snapshot handle, `FrameMailbox`, and one named `veyra-media-engine` thread. The worker in `src/video/worker.rs` owns `Decoder`; dropping/replacing it releases FFmpeg, swscale, swresample, and active ALSA resources. Each active audio output also owns a bounded-queue ALSA writer thread. GPUI never receives native decoder or device pointers. The mailbox is latest-wins: publishing a new frame replaces an older unpresented frame; GPUI similarly replaces its prior `RenderImage`. `PresentationClock` in `src/video/rendering/decoder.rs` applies decoded PTS values in stream time-base seconds before presentation admission, so packet decode speed does not determine playback speed.
 
 The architecture is intentionally simple, but timing synchronization, bounded queues, and a formal playback state machine remain incomplete.

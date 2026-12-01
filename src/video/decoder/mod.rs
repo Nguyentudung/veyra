@@ -48,6 +48,8 @@ impl Decoder {
                 .map(|v| v.to_ascii_lowercase());
             state.file_size = file_size;
             if let Some(video) = video.as_ref() {
+                state.video_width = (*video.context).width.max(0) as u32;
+                state.video_height = (*video.context).height.max(0) as u32;
                 state.video_codec = codec_name(video.context);
                 state.video_fps = video.frame_rate;
                 state.video_bitrate =
@@ -88,6 +90,10 @@ impl Decoder {
 
     pub(crate) fn reset_presentation_clock(&mut self) {
         self.presentation_clock.reset();
+    }
+
+    pub(crate) fn set_presentation_bounds(&mut self, width: u32, height: u32) {
+        self.renderer.set_presentation_bounds(width, height);
     }
 
     pub(crate) fn pause_audio(&mut self) {
@@ -143,11 +149,6 @@ impl Decoder {
             }
             super::ffi::av_packet_unref(packet);
             rendering::publish_completed(&mut self.renderer, frame_out, snapshot)?;
-            if let Some(video) = self.video.as_ref() {
-                let mut state = snapshot.lock().unwrap();
-                state.video_width = (*video.context).width as u32;
-                state.video_height = (*video.context).height as u32;
-            }
             Ok(())
         }
     }

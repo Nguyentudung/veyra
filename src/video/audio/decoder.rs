@@ -85,10 +85,20 @@ fn apply_volume(samples: &mut [u8], snapshot: &Arc<Mutex<Snapshot>>) {
     } else {
         (volume / 100.0).clamp(0.0, 1.0) as f32
     };
+    // Normal playback is full volume. Avoid decoding and re-encoding every
+    // PCM sample just to multiply it by one; it also avoids touching an audio
+    // buffer that will be handed unchanged to ALSA.
+    if gain == 1.0 {
+        return;
+    }
+    if gain == 0.0 {
+        samples.fill(0);
+        return;
+    }
     for sample in samples.chunks_exact_mut(2) {
-        let value = i16::from_ne_bytes([sample[0], sample[1]]);
+        let value = i16::from_le_bytes([sample[0], sample[1]]);
         let scaled = (value as f32 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        sample.copy_from_slice(&scaled.to_ne_bytes());
+        sample.copy_from_slice(&scaled.to_le_bytes());
     }
 }
 
@@ -97,5 +107,35 @@ fn check(code: i32, operation: &str) -> Result<(), String> {
         Err(format!("{operation} failed ({code})"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_volume;
+    use crate::video::state::Snapshot;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn unity_gain_leaves_little_endian_samples_untouched() {
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            volume: 100.0,
+            ..Default::default()
+        }));
+        let mut samples = vec![0x34, 0x12, 0xcc, 0xed];
+        apply_volume(&mut samples, &snapshot);
+        assert_eq!(samples, vec![0x34, 0x12, 0xcc, 0xed]);
+    }
+
+    #[test]
+    fn muted_audio_is_silenced_without_per_sample_scaling() {
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            muted: true,
+            volume: 100.0,
+            ..Default::default()
+        }));
+        let mut samples = vec![0x34, 0x12, 0xcc, 0xed];
+        apply_volume(&mut samples, &snapshot);
+        assert_eq!(samples, vec![0; 4]);
     }
 }

@@ -12,6 +12,7 @@ use crate::{
     scripting::{PlaybackEvent, ScriptManager},
     statistics::{StatisticsCollector, StatisticsSnapshot},
     utils::format_time,
+    video::rendering::PRESENTATION_INTERVAL,
 };
 use gpui::{
     App, Application, Bounds, ClickEvent, Context, CursorStyle, FocusHandle, Focusable, FontWeight,
@@ -32,7 +33,7 @@ const WINDOW_WIDTH: f32 = 1024.0;
 const WINDOW_HEIGHT: f32 = 640.0;
 /// Keep video responsive at source cadence, but never spin the UI at 60 Hz
 /// when there is no moving image to display.
-const VIDEO_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const VIDEO_POLL_INTERVAL: Duration = PRESENTATION_INTERVAL;
 const UI_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const STATS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -118,6 +119,7 @@ struct Player {
     scripts_start_pending: bool,
     scripts_start_deadline: Option<Instant>,
     stream_frame_seen: bool,
+    presentation_bounds: Option<(u32, u32)>,
     focus: FocusHandle,
 }
 
@@ -156,6 +158,7 @@ impl Player {
             scripts_start_pending: false,
             scripts_start_deadline: None,
             stream_frame_seen: false,
+            presentation_bounds: None,
             focus: cx.focus_handle(),
         };
         if let Some(path) = std::env::var_os("VEYRA_OPEN_MEDIA") {
@@ -282,6 +285,20 @@ impl Player {
             UI_REFRESH_INTERVAL
         } else {
             IDLE_POLL_INTERVAL
+        }
+    }
+
+    fn sync_presentation_bounds(&mut self, window: &Window, client_chrome: bool) {
+        let viewport = window.viewport_size();
+        let chrome_height = if client_chrome { 42.0 } else { 0.0 };
+        let scale_factor = window.scale_factor();
+        let bounds = (
+            device_pixels(f32::from(viewport.width), scale_factor),
+            device_pixels(f32::from(viewport.height) - chrome_height, scale_factor),
+        );
+        if self.presentation_bounds != Some(bounds) {
+            self.presentation_bounds = Some(bounds);
+            self.engine.set_presentation_bounds(bounds.0, bounds.1);
         }
     }
 
@@ -1641,6 +1658,7 @@ impl Focusable for Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let client_chrome = !window.is_fullscreen();
+        self.sync_presentation_bounds(window, client_chrome);
         let can_resize = client_chrome && !window.is_maximized();
         div()
             .id("veyra-root")
@@ -1861,6 +1879,15 @@ fn seek_fraction(x: f32, width: f32) -> f32 {
     ((x - (width - track_width) / 2.0) / track_width).clamp(0.0, 1.0)
 }
 
+fn device_pixels(logical_pixels: f32, scale_factor: f32) -> u32 {
+    let scale_factor = (scale_factor.is_finite() && scale_factor > 0.0)
+        .then_some(scale_factor)
+        .unwrap_or(1.0);
+    (logical_pixels.max(1.0) * scale_factor)
+        .ceil()
+        .min(u32::MAX as f32) as u32
+}
+
 fn track_is_ready(path: &std::path::Path, snapshot: &Snapshot) -> bool {
     snapshot.error.is_none()
         && snapshot.file_path.as_deref() == Some(path.to_string_lossy().as_ref())
@@ -1868,7 +1895,7 @@ fn track_is_ready(path: &std::path::Path, snapshot: &Snapshot) -> bool {
 
 #[cfg(test)]
 mod ui_tests {
-    use super::{seek_fraction, track_is_ready, volume_fraction};
+    use super::{device_pixels, seek_fraction, track_is_ready, volume_fraction};
     use crate::playback::Snapshot;
     use std::path::Path;
 
@@ -1900,6 +1927,13 @@ mod ui_tests {
         assert!(!track_is_ready(Path::new("/media/new.mp3"), &snapshot));
         snapshot.error = None;
         assert!(track_is_ready(Path::new("/media/new.mp3"), &snapshot));
+    }
+
+    #[test]
+    fn presentation_bounds_use_device_pixels_and_never_become_zero() {
+        assert_eq!(device_pixels(1024.0, 1.0), 1024);
+        assert_eq!(device_pixels(512.0, 2.0), 1024);
+        assert_eq!(device_pixels(0.0, 1.0), 1);
     }
 }
 

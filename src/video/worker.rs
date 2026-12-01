@@ -4,6 +4,9 @@ use std::sync::{Arc, Mutex, mpsc};
 pub fn run(rx: mpsc::Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, frame: Arc<FrameMailbox>) {
     let mut decoder = None;
     let mut paused = false;
+    // The UI can report its canvas before media is open. Retain that value so
+    // the first decoder also starts at the right conversion size.
+    let mut presentation_bounds = None;
     loop {
         // There is no work to do while paused or without an open decoder.
         // Blocking here replaces the old 8/16 ms polling loops and lets the
@@ -13,7 +16,14 @@ pub fn run(rx: mpsc::Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, frame: A
                 Ok(command) => command,
                 Err(_) => return,
             };
-            if handle_command(command, &mut decoder, &mut paused, &snapshot, &frame) {
+            if handle_command(
+                command,
+                &mut decoder,
+                &mut paused,
+                &mut presentation_bounds,
+                &snapshot,
+                &frame,
+            ) {
                 return;
             }
             continue;
@@ -25,7 +35,14 @@ pub fn run(rx: mpsc::Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, frame: A
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             };
-            if handle_command(command, &mut decoder, &mut paused, &snapshot, &frame) {
+            if handle_command(
+                command,
+                &mut decoder,
+                &mut paused,
+                &mut presentation_bounds,
+                &snapshot,
+                &frame,
+            ) {
                 return;
             }
         }
@@ -59,6 +76,7 @@ fn handle_command(
     command: Command,
     decoder: &mut Option<Decoder>,
     paused: &mut bool,
+    presentation_bounds: &mut Option<(u32, u32)>,
     snapshot: &Arc<Mutex<Snapshot>>,
     frame: &Arc<FrameMailbox>,
 ) -> bool {
@@ -70,7 +88,10 @@ fn handle_command(
             frame.clear();
             *decoder = None;
             match Decoder::open(&path) {
-                Ok(new_decoder) => {
+                Ok(mut new_decoder) => {
+                    if let Some((width, height)) = *presentation_bounds {
+                        new_decoder.set_presentation_bounds(width, height);
+                    }
                     let duration = new_decoder.duration();
                     let metadata = new_decoder.metadata();
                     *decoder = Some(new_decoder);
@@ -81,6 +102,8 @@ fn handle_command(
                     state.error = None;
                     state.position = 0.0;
                     state.duration = duration;
+                    state.video_width = metadata.video_width;
+                    state.video_height = metadata.video_height;
                     state.file_name = metadata.file_name;
                     state.file_path = metadata.file_path;
                     state.container = metadata.container;
@@ -136,6 +159,13 @@ fn handle_command(
                     snapshot.lock().unwrap().error = Some(error);
                 }
                 frame.wake();
+            }
+        }
+        Command::PresentationBounds { width, height } => {
+            let bounds = (width.max(1), height.max(1));
+            *presentation_bounds = Some(bounds);
+            if let Some(decoder) = decoder.as_mut() {
+                decoder.set_presentation_bounds(bounds.0, bounds.1);
             }
         }
         Command::Volume(volume) => {

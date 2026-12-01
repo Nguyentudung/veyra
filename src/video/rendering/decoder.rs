@@ -1,6 +1,6 @@
 use super::super::FrameMailbox;
 use super::super::ffi;
-use super::{frame::VideoFrame, renderer::VideoRenderer};
+use super::{PRESENTATION_INTERVAL, frame::VideoFrame, renderer::VideoRenderer};
 use std::{
     sync::{Arc, Mutex},
     thread,
@@ -10,6 +10,13 @@ use std::{
 pub(crate) struct PresentationClock {
     started_at: Option<Instant>,
     first_pts: Option<f64>,
+    /// The next source PTS at which a CPU presentation can be useful. The
+    /// current GPUI image route consumes at most one frame per UI polling
+    /// interval, so this avoids scaling, allocating and uploading source
+    /// frames that the one-frame latest-wins mailbox would discard anyway.
+    next_presentation_pts: Option<f64>,
+    last_seen_pts: Option<f64>,
+    conversion_frames: u64,
     diagnostics: DiagnosticMode,
     diagnostics_frames: u64,
     diagnostics_started: Instant,
@@ -63,6 +70,9 @@ impl PresentationClock {
         Self {
             started_at: None,
             first_pts: None,
+            next_presentation_pts: None,
+            last_seen_pts: None,
+            conversion_frames: 0,
             diagnostics,
             diagnostics_frames: 0,
             diagnostics_started: Instant::now(),
@@ -72,6 +82,8 @@ impl PresentationClock {
     pub(crate) fn reset(&mut self) {
         self.started_at = None;
         self.first_pts = None;
+        self.next_presentation_pts = None;
+        self.last_seen_pts = None;
     }
 
     fn wait_until(&mut self, pts: f64) {
@@ -90,6 +102,50 @@ impl PresentationClock {
 
     fn diagnostics(&self) -> DiagnosticMode {
         self.diagnostics
+    }
+
+    /// Returns whether this decoded frame should enter the CPU presentation
+    /// path. Decoder output still advances at every source PTS; only the
+    /// expensive conversion/allocation/upload route is rate-limited to the
+    /// cadence at which the UI can consume it.
+    ///
+    /// The gate advances an independent deadline rather than simply comparing
+    /// this frame to the previously admitted frame. That preserves the best
+    /// available cadence for rates such as 90 fps, where a simple every-other
+    /// frame rule would unnecessarily fall to 45 fps. Repeated or regressing
+    /// PTS values are not gated so malformed streams retain the previous
+    /// conservative "show every decoded frame" behavior.
+    fn should_admit_presentation(&mut self, pts: f64) -> bool {
+        let interval = PRESENTATION_INTERVAL.as_secs_f64();
+        if interval <= 0.0 || !pts.is_finite() {
+            return true;
+        }
+        if self.last_seen_pts.is_some_and(|previous| pts <= previous) {
+            self.last_seen_pts = Some(pts);
+            self.next_presentation_pts = Some(pts + interval);
+            return true;
+        }
+        self.last_seen_pts = Some(pts);
+
+        let Some(next) = self.next_presentation_pts else {
+            self.next_presentation_pts = Some(pts + interval);
+            return true;
+        };
+        if pts < next {
+            return false;
+        }
+
+        // A seek/reset normally clears this state. If a stream nevertheless
+        // jumps far forward, advance in one calculation rather than looping
+        // once per skipped presentation interval.
+        let elapsed_intervals = ((pts - next) / interval).floor().max(0.0);
+        self.next_presentation_pts = Some(next + (elapsed_intervals + 1.0) * interval);
+        true
+    }
+
+    fn record_conversion(&mut self) -> u64 {
+        self.conversion_frames = self.conversion_frames.saturating_add(1);
+        self.conversion_frames
     }
 
     /// Reports diagnostic frames at a low rate without adding work per frame.
@@ -143,11 +199,11 @@ pub(crate) unsafe fn decode_video(
         // has a chance to slow the decoder down.
         clock.wait_until(timestamp);
         let processing_started = Instant::now();
-        let rendered = match clock.diagnostics() {
+        let (rendered, measured_processing) = match clock.diagnostics() {
             // This probe does not touch the renderer at all.
             DiagnosticMode::DecodeOnly => {
                 clock.observe_diagnostic_frame(frame, timestamp);
-                None
+                (None, true)
             }
             // Match the software renderer's BGRA allocation size, but do not
             // create a swscale context, scale pixels, or publish to Rune.
@@ -157,7 +213,7 @@ pub(crate) unsafe fn decode_video(
                     .saturating_mul(4);
                 std::hint::black_box(vec![0_u8; bytes]);
                 clock.observe_diagnostic_frame(frame, timestamp);
-                None
+                (None, true)
             }
             // Exercise sws_getContext, the BGRA allocation and sws_scale; drop
             // the converted frame before it can reach the Rune upload path.
@@ -165,7 +221,7 @@ pub(crate) unsafe fn decode_video(
                 let converted = renderer.convert(frame, timestamp)?;
                 std::hint::black_box(converted);
                 clock.observe_diagnostic_frame(frame, timestamp);
-                None
+                (None, true)
             }
             // Same as scale-only, but SoftwareRenderer places a canary after
             // the output allocation and reports a destination overrun before
@@ -174,20 +230,43 @@ pub(crate) unsafe fn decode_video(
                 let converted = renderer.convert(frame, timestamp)?;
                 std::hint::black_box(converted);
                 clock.observe_diagnostic_frame(frame, timestamp);
-                None
+                (None, true)
             }
             // This is intentionally the ordinary renderer path, named so a
             // capture can explicitly include the Rune presentation boundary.
             DiagnosticMode::RenderOnly | DiagnosticMode::Disabled => {
-                renderer.convert(frame, timestamp)?
+                if clock.should_admit_presentation(timestamp) {
+                    let rendered = renderer.convert(frame, timestamp)?;
+                    (rendered, true)
+                } else {
+                    (None, false)
+                }
             }
         };
-        let processing_ms = processing_started.elapsed().as_secs_f64() * 1000.0;
         if let Some(frame) = rendered {
             publish_frame(frame, output, snapshot);
         }
-        let mut state = snapshot.lock().unwrap();
-        state.video_frames_processed = state.video_frames_processed.saturating_add(1);
+        let processing = measured_processing.then(|| {
+            (
+                processing_started.elapsed().as_secs_f64() * 1000.0,
+                clock.record_conversion(),
+            )
+        });
+        record_decoded_frame(frame, processing, snapshot);
+    }
+    Ok(())
+}
+
+fn record_decoded_frame(
+    frame: *mut ffi::AVFrame,
+    processing: Option<(f64, u64)>,
+    snapshot: &Arc<Mutex<super::super::state::Snapshot>>,
+) {
+    let mut state = snapshot.lock().unwrap();
+    state.video_width = unsafe { (*frame).width.max(0) as u32 };
+    state.video_height = unsafe { (*frame).height.max(0) as u32 };
+    state.video_frames_processed = state.video_frames_processed.saturating_add(1);
+    if let Some((processing_ms, conversion_count)) = processing {
         state.frame_processing_ms = Some(processing_ms);
         state.frame_processing_peak_ms = Some(
             state
@@ -195,11 +274,10 @@ pub(crate) unsafe fn decode_video(
                 .unwrap_or(0.0)
                 .max(processing_ms),
         );
-        let count = state.video_frames_processed as f64;
         let previous = state.frame_processing_avg_ms.unwrap_or(processing_ms);
-        state.frame_processing_avg_ms = Some(previous + (processing_ms - previous) / count);
+        state.frame_processing_avg_ms =
+            Some(previous + (processing_ms - previous) / conversion_count as f64);
     }
-    Ok(())
 }
 
 pub(crate) fn publish_completed(
@@ -303,5 +381,31 @@ mod tests {
         let seconds =
             timestamp_seconds_from_parts(i64::MIN, 2, time_base(1, 60_000), time_base(1, 120));
         assert!((seconds - 1.0 / 60.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn presentation_gate_skips_only_frames_above_the_ui_handoff_cadence() {
+        let mut clock = PresentationClock::new();
+        assert!(clock.should_admit_presentation(0.0));
+        assert!(!clock.should_admit_presentation(1.0 / 120.0));
+        assert!(clock.should_admit_presentation(2.0 / 120.0));
+    }
+
+    #[test]
+    fn presentation_gate_keeps_the_best_available_cadence_for_90_fps_input() {
+        let mut clock = PresentationClock::new();
+        assert!(clock.should_admit_presentation(0.0));
+        assert!(!clock.should_admit_presentation(1.0 / 90.0));
+        assert!(clock.should_admit_presentation(2.0 / 90.0));
+        assert!(clock.should_admit_presentation(3.0 / 90.0));
+        assert!(!clock.should_admit_presentation(4.0 / 90.0));
+        assert!(clock.should_admit_presentation(5.0 / 90.0));
+    }
+
+    #[test]
+    fn repeated_timestamps_are_not_silently_suppressed() {
+        let mut clock = PresentationClock::new();
+        assert!(clock.should_admit_presentation(0.0));
+        assert!(clock.should_admit_presentation(0.0));
     }
 }

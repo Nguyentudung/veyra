@@ -14,7 +14,7 @@ in the Statistics panel and Lua `veyra.get_statistics().video` table.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
-| `VEYRA_VIDEO_THREADS` | `auto` | `auto` uses one fewer logical CPU, capped at 8; `1` selects a single decoder thread; a positive number is capped at available logical CPUs. |
+| `VEYRA_VIDEO_THREADS` | `auto` | `auto` leaves one logical CPU free on systems with up to five CPUs and two on systems with six or more, capped at 8; `1` selects a single decoder thread; a positive number is capped at available logical CPUs. |
 | `VEYRA_VIDEO_THREAD_MODE` | `auto` | `auto` lets FFmpeg use every thread type supported by the codec; `frame` emphasizes throughput; `slice` can reduce decoding latency when the stream supports slice threading. |
 
 Frame threading can buffer extra decoded frames, so use
@@ -25,29 +25,30 @@ playback does not fail solely because of a threading preference.
 
 ## Runtime paths
 
-- `gpu-video` remains the default renderer. It passes Y/UV data to Rune rather
-  than allocating and uploading a CPU BGRA frame for normal playback. NV12
-  keeps its two-plane path; decoded YUV420P now uploads Y, Cb and Cr directly
-  to three GPU planes, avoiding the previous per-frame CPU Cb/Cr interleave
-  and its reusable 4K-scale scratch buffer.
-- Rune's GPU context is handed to the media worker on every UI wake, including
-  frame-only wakes. This lets a stream switch from its startup fallback to the
-  direct Y/UV path as soon as Rune finishes its first draw, rather than waiting
-  for the 250 ms controls refresh.
-- The software fallback no longer zero-fills an output frame just before
-  libswscale overwrites it. It exposes that allocation only after FFmpeg has
-  produced all visible rows.
-- The direct YUV path starts with three leased texture slots and allocates a
-  fourth only under contention. This saves one full YUV420 picture (about 3 MiB
-  at 1080×1920) when three suffice, while bounding memory and dropping a
-  frame if a stalled compositor exhausts all four slots.
+- The default renderer is the GPUI-compatible software path: FFmpeg software
+  decode, `sws_scale` to BGRA, then a GPUI `RenderImage` upload. The optional
+  `VEYRA_VIDEO_RENDERER=vulkan-readback` path is an off-screen YUV conversion
+  experiment that still reads BGRA back to CPU memory; it is not the default
+  and is not zero-copy.
+- The software scaler allocates uninitialised output because `sws_scale`
+  overwrites visible rows. It scales no larger than 1600×900 and, once the UI
+  reports a device-pixel canvas, no larger than that visible canvas. Source
+  images are never upscaled by this policy.
+- Source PTS still paces decoding. For sources faster than the UI's existing
+  16 ms mailbox poll interval, only frames that can be useful at that handoff
+  cadence enter the BGRA conversion/allocation/upload path. Decoding and the
+  media clock continue for every source frame; this removes work that would
+  otherwise be overwritten in the one-frame latest-wins mailbox.
+- The worker-to-UI mailbox holds one owned frame. Replacing an unread frame
+  releases its CPU allocation outside the mailbox lock; GPUI drops the old
+  image atlas entry when it accepts the next image.
+- Audio uses a bounded one-second PCM queue and a dedicated ALSA writer thread,
+  so a blocking `snd_pcm_writei` does not block demuxing or video conversion.
 - Lua script directory scanning and runtime creation are deferred until a
   stream has its first frame (or one second for audio-only media). Explicit
   reload/console use starts it immediately.
-- Source-paced video sleeps for most of a frame interval, then spends up to
-  250 microseconds spinning for its deadline. This intentionally consumes a
-  small amount of extra CPU to reduce scheduler jitter without busy-waiting for
-  an entire frame.
+- Source-paced video parks the media thread until its deadline; it does not use
+  a busy-spin tail.
 - Benchmark telemetry is opt-in and sampled at the existing 250 ms statistics
   cadence, so ordinary launches do not incur file-writing work.
 
@@ -63,7 +64,8 @@ None of these values alone is a universal physical-display presentation counter.
   fabricated from an unreliable nominal FPS.
 - **Veyra delivery FPS** (`delivery_fps`) is the delta of its
   `rendered_frames` output counter across the measurement window. It represents
-  frames handed to `NativeSurface` per second, not confirmed compositor scanout.
+  frames handed to GPUI as `RenderImage` values per second, not confirmed
+  compositor scanout.
 - **mpv display-sync telemetry** has no presentation-FPS label. When active,
   `display_sync_scheduled_cadence_fps = estimated_display_fps / vsync_ratio`
   is a scheduler/source cadence that may exceed physical refresh because drops
@@ -128,7 +130,7 @@ make benchmark-headless
 ```
 
 `benchmark-headless` clears inherited Wayland socket variables, forces
-Rune/winit to X11, and records `--headless` before starting Xvfb. Do not simply
+GPUI/winit to X11, and records `--headless` before starting Xvfb. Do not simply
 wrap `make benchmark` in `xvfb-run` from a Wayland shell: winit can otherwise
 select the parent Wayland session instead of the Xvfb display.
 

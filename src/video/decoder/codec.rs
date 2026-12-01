@@ -138,8 +138,14 @@ impl ThreadMode {
 
 fn resolve_thread_count(value: Option<&str>, available: usize) -> usize {
     let available = available.max(1);
+    // Frame-threaded codecs can readily occupy every requested core. Leaving
+    // two cores on systems with at least six logical CPUs avoids starving the
+    // GPUI compositor, media-worker conversion work, audio, and the desktop;
+    // smaller systems retain the previous one-core reservation. Explicit
+    // user choices remain unchanged.
+    let reserve_for_app = if available >= 6 { 2 } else { 1 };
     let automatic = available
-        .saturating_sub(1)
+        .saturating_sub(reserve_for_app)
         .clamp(1, DEFAULT_MAX_VIDEO_THREADS);
     match value.map(str::trim) {
         None | Some("") | Some("auto") | Some("0") => automatic,
@@ -209,7 +215,9 @@ mod tests {
     fn automatic_thread_count_keeps_a_cpu_for_the_app() {
         assert_eq!(resolve_thread_count(None, 1), 1);
         assert_eq!(resolve_thread_count(Some("auto"), 2), 1);
-        assert_eq!(resolve_thread_count(Some("0"), 8), 7);
+        assert_eq!(resolve_thread_count(Some("0"), 4), 3);
+        assert_eq!(resolve_thread_count(Some("0"), 5), 4);
+        assert_eq!(resolve_thread_count(Some("0"), 8), 6);
         assert_eq!(resolve_thread_count(None, 32), DEFAULT_MAX_VIDEO_THREADS);
     }
 

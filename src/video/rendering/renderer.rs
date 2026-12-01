@@ -15,6 +15,10 @@ pub(crate) struct SoftwareRenderer {
     context: *mut ffi::SwsContext,
     source_format: Option<(i32, i32, i32)>,
     presentation_size: Option<(i32, i32)>,
+    /// Device-pixel bounds of the current video canvas. This lets the CPU
+    /// converter avoid generating image pixels that GPUI would immediately
+    /// downscale during presentation.
+    presentation_bounds: Option<(u32, u32)>,
     /// A diagnostics-only canary after the BGRA image. This is never enabled
     /// during normal playback and lets us prove an out-of-bounds destination
     /// write before the allocator reports later heap corruption.
@@ -27,6 +31,7 @@ impl SoftwareRenderer {
             context: std::ptr::null_mut(),
             source_format: None,
             presentation_size: None,
+            presentation_bounds: None,
             output_guard_bytes: matches!(
                 std::env::var("VEYRA_VIDEO_DIAGNOSTICS").as_deref(),
                 Ok("scale-guard")
@@ -42,7 +47,8 @@ impl SoftwareRenderer {
         let source_width = (*frame).width;
         let source_height = (*frame).height;
         let source_format = (*frame).format;
-        let (width, height) = presentation_size(source_width, source_height)?;
+        let (width, height) =
+            presentation_size(source_width, source_height, self.presentation_bounds)?;
         let current_source = (source_width, source_height, source_format);
         if self.context.is_null()
             || self.source_format != Some(current_source)
@@ -178,6 +184,10 @@ impl SoftwareRenderer {
         }
         Ok((packed, width as u32, height as u32))
     }
+
+    pub(crate) fn set_presentation_bounds(&mut self, width: u32, height: u32) {
+        self.presentation_bounds = Some((width.max(1), height.max(1)));
+    }
 }
 
 impl Drop for SoftwareRenderer {
@@ -190,18 +200,35 @@ impl Drop for SoftwareRenderer {
     }
 }
 
-fn presentation_size(source_width: i32, source_height: i32) -> Result<(i32, i32), String> {
+fn presentation_size(
+    source_width: i32,
+    source_height: i32,
+    presentation_bounds: Option<(u32, u32)>,
+) -> Result<(i32, i32), String> {
     if source_width <= 0 || source_height <= 0 {
         return Err("invalid software frame dimensions".into());
     }
     let source_pixels = (source_width as usize)
         .checked_mul(source_height as usize)
         .ok_or("software frame size overflow")?;
-    if source_pixels <= MAX_PRESENTATION_PIXELS {
+    let pixel_cap_scale = if source_pixels > MAX_PRESENTATION_PIXELS {
+        (MAX_PRESENTATION_PIXELS as f64 / source_pixels as f64).sqrt()
+    } else {
+        1.0
+    };
+    let canvas_scale = presentation_bounds
+        .filter(|(width, height)| *width > 0 && *height > 0)
+        .map(|(width, height)| {
+            (width as f64 / source_width as f64)
+                .min(height as f64 / source_height as f64)
+                .min(1.0)
+        })
+        .unwrap_or(1.0);
+    let scale = pixel_cap_scale.min(canvas_scale);
+    if scale >= 1.0 {
         return Ok((source_width, source_height));
     }
 
-    let scale = (MAX_PRESENTATION_PIXELS as f64 / source_pixels as f64).sqrt();
     let width = (source_width as f64 * scale).floor().max(1.0) as i32;
     let height = (source_height as f64 * scale).floor().max(1.0) as i32;
     Ok((width, height))
@@ -230,6 +257,12 @@ impl VideoRenderer {
                 );
                 Self::Software(SoftwareRenderer::new())
             }
+        }
+    }
+
+    pub(crate) fn set_presentation_bounds(&mut self, width: u32, height: u32) {
+        if let Self::Software(renderer) = self {
+            renderer.set_presentation_bounds(width, height);
         }
     }
 
@@ -323,13 +356,25 @@ mod tests {
 
     #[test]
     fn keeps_small_frames_at_native_size() {
-        assert_eq!(presentation_size(1280, 720).unwrap(), (1280, 720));
+        assert_eq!(presentation_size(1280, 720, None).unwrap(), (1280, 720));
     }
 
     #[test]
     fn caps_large_frames_while_preserving_aspect_ratio() {
-        let (width, height) = presentation_size(3840, 2160).unwrap();
+        let (width, height) = presentation_size(3840, 2160, None).unwrap();
         assert!(width as usize * height as usize <= MAX_PRESENTATION_PIXELS);
         assert!(((width as f64 / height as f64) - (16.0 / 9.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn limits_large_frames_to_the_visible_canvas_without_upscaling() {
+        assert_eq!(
+            presentation_size(3840, 2160, Some((1024, 598))).unwrap(),
+            (1024, 576)
+        );
+        assert_eq!(
+            presentation_size(768, 576, Some((1024, 598))).unwrap(),
+            (768, 576)
+        );
     }
 }

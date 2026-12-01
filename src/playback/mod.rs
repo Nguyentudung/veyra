@@ -56,6 +56,12 @@ impl Engine {
     pub fn seek_to(&self, seconds: f64) {
         let _ = self.tx.send(Command::SeekTo(seconds));
     }
+    /// Tells the software presentation path how many device pixels are
+    /// currently visible. This is intentionally separate from the source
+    /// dimensions in `Snapshot`: it bounds only transient CPU/GPU image work.
+    pub fn set_presentation_bounds(&self, width: u32, height: u32) {
+        let _ = self.tx.send(Command::PresentationBounds { width, height });
+    }
     pub fn set_volume(&self, volume: f64) {
         let _ = self.tx.send(Command::Volume(volume));
     }
